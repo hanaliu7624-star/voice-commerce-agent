@@ -33,7 +33,8 @@ logger = logging.getLogger("voice_commerce.web")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0")
-WEB_PORT = int(os.getenv("WEB_PORT", "7860"))
+# 本地默认 7860；托管平台（Cloud Run / 各类 PaaS）只注入 PORT，优先用它
+WEB_PORT = int(os.getenv("WEB_PORT") or os.getenv("PORT") or "7860")
 
 app = FastAPI(title="Voice Commerce Agent", version="0.2.0")
 
@@ -243,13 +244,19 @@ def main() -> None:
     logging.info("LLM_API_KEY 已加载: %s (长度=%s)", bool(LLM_API_KEY), len(LLM_API_KEY or ""))
     require_api_key()  # 启动时立刻失败，避免打开网页后才报错
     require_db()
-    # 网关若不支持 audio/speech，单次调用要卡十几秒；启动时探一次，后续直接降级
+    # 网关若不支持 audio/speech，单次调用要卡十几秒；启动时探一次，后续直接降级。
+    # 放到后台线程：托管平台对启动时间有硬超时，不能被这次探测拖住。
+    import threading
+
     from voice_commerce.speech import probe_tts_available
 
-    if probe_tts_available():
-        logging.info("TTS 探测通过：使用云端语音播报")
-    else:
-        logging.warning("TTS 不可用：播报将降级为浏览器本地语音（文字不受影响）")
+    def _probe_tts() -> None:
+        if probe_tts_available():
+            logging.info("TTS 探测通过：使用云端语音播报")
+        else:
+            logging.warning("TTS 不可用：播报将降级为浏览器本地语音（文字不受影响）")
+
+    threading.Thread(target=_probe_tts, name="tts-probe", daemon=True).start()
     uvicorn.run(
         "voice_commerce.web:app",
         host=WEB_HOST,

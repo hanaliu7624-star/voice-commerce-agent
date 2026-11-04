@@ -332,12 +332,68 @@
     ]);
   }
 
+  // 浏览器录出来的是 webm/opus，部分 whisper 实现解不出 webm 的时长字段
+  // （报 "webm duration parsing requires full EBML parser" 直接 500）。
+  // 这里在浏览器解码并重采样成 16k 单声道 PCM WAV 再上传：
+  // 不依赖服务端装 ffprobe，体积也可控（30s 约 960KB）。
+  async function toWavBlob(blob) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx || !window.OfflineAudioContext) return null;
+    const ctx = new Ctx();
+    try {
+      const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+      const rate = 16000;
+      const frames = Math.max(1, Math.ceil(decoded.duration * rate));
+      const offline = new OfflineAudioContext(1, frames, rate);
+      const source = offline.createBufferSource();
+      source.buffer = decoded;
+      source.connect(offline.destination);
+      source.start();
+      const rendered = await offline.startRendering();
+      const pcm = rendered.getChannelData(0);
+
+      const buffer = new ArrayBuffer(44 + pcm.length * 2);
+      const view = new DataView(buffer);
+      const writeStr = (offset, s) => {
+        for (let i = 0; i < s.length; i += 1) view.setUint8(offset + i, s.charCodeAt(i));
+      };
+      writeStr(0, "RIFF");
+      view.setUint32(4, 36 + pcm.length * 2, true);
+      writeStr(8, "WAVE");
+      writeStr(12, "fmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true); // PCM
+      view.setUint16(22, 1, true); // 单声道
+      view.setUint32(24, rate, true);
+      view.setUint32(28, rate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, "data");
+      view.setUint32(40, pcm.length * 2, true);
+      let offset = 44;
+      for (let i = 0; i < pcm.length; i += 1, offset += 2) {
+        const s = Math.max(-1, Math.min(1, pcm[i]));
+        view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      }
+      return new Blob([view], { type: "audio/wav" });
+    } catch (err) {
+      return null; // 解码失败就退回原始录音，不在这里把链路堵死
+    } finally {
+      try {
+        ctx.close();
+      } catch (_) {
+        /* 忽略 */
+      }
+    }
+  }
+
   async function uploadVoice(blob) {
     const formData = new FormData();
     formData.append("session_id", sessionId);
     // 播报改由 /api/tts 单独取，这里不让服务端合成，避免拖慢转写与回答
     formData.append("speak", "false");
-    const ext = blob.type.includes("mp4") ? "mp4" : "webm";
+    const type = blob.type || "audio/webm";
+    const ext = type.includes("wav") ? "wav" : type.includes("mp4") ? "mp4" : "webm";
     formData.append("audio", blob, `recording.${ext}`);
     const res = await fetchWithTimeout(
       "/api/voice",
@@ -600,7 +656,15 @@
         setStatus("录音数据为空，请重试或改用文字。", "error");
         return;
       }
-      await runAttempt({ kind: "voice", blob });
+      // 先转 WAV：网关的 whisper 对 webm 会直接 500，WAV 才是稳的
+      let payload = blob;
+      const wav = await toWavBlob(blob);
+      if (wav && wav.size >= MIN_BLOB_BYTES) {
+        payload = wav;
+      } else if (!wav) {
+        console.warn("音频转 WAV 失败，回退上传原始录音", blob.type, blob.size);
+      }
+      await runAttempt({ kind: "voice", blob: payload });
     };
 
     try {
