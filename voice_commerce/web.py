@@ -275,10 +275,11 @@ def main() -> None:
     from voice_commerce.speech import probe_tts_available
 
     def _probe_tts() -> None:
-        if probe_tts_available():
-            logging.info("TTS 探测通过：使用云端语音播报")
+        provider = probe_tts_available()
+        if provider:
+            logging.info("播报可用：%s", provider)
         else:
-            logging.warning("TTS 不可用：播报将降级为浏览器本地语音（文字不受影响）")
+            logging.warning("播报不可用：将降级为浏览器本地语音（文字不受影响）")
 
     threading.Thread(target=_probe_tts, name="tts-probe", daemon=True).start()
     uvicorn.run(

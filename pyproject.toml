@@ -28,6 +28,8 @@ web = [
     "python-multipart>=0.0.9",
     # 自带静态 ffmpeg，用于把浏览器录的 webm 转成 ASR 能吃的 WAV
     "imageio-ffmpeg>=0.5.0",
+    # 免费在线语音：云端 TTS 无可用渠道时的第二层播报兜底（无需 Key）
+    "edge-tts>=7.0.0",
 ]
 
 [project.scripts]
