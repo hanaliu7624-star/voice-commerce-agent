@@ -26,6 +26,8 @@ web = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
     "python-multipart>=0.0.9",
+    # 自带静态 ffmpeg，用于把浏览器录的 webm 转成 ASR 能吃的 WAV
+    "imageio-ffmpeg>=0.5.0",
 ]
 
 [project.scripts]

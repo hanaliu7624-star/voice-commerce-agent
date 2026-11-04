@@ -22,6 +22,7 @@
   const recHint = document.getElementById("recHint");
 
   // ---- 可调参数 ----
+  const BUILD = "2026-11-04.3"; // 改前端时同步更新，用来确认浏览器拿到的是新脚本
   const MAX_RECORD_MS = 30000;
   const MIN_VOICE_MS = 600;
   const SILENCE_DB = -50; // 低于此 dBFS 视为静音
@@ -49,6 +50,7 @@
   let silenceSince = 0;
   let hasVoice = false;
   let maxTimer = null;
+  let lastConvertError = "";
 
   // 播报状态
   let currentAudio = null;
@@ -314,7 +316,13 @@
   }
 
   function handleTurnError(err, attempt) {
-    const message = err.message || String(err);
+    let message = err.message || String(err);
+    // 这条报错说明送上来的还是 webm：前端转码没生效，补齐可诊断的线索
+    if (/EBML|webm duration/i.test(message)) {
+      message += lastConvertError
+        ? `（前端转 WAV 失败：${lastConvertError}）`
+        : "（前端没能转码，浏览器可能仍在跑旧脚本，请按 Ctrl+Shift+R 强制刷新）";
+    }
     const bubble = appendBubble("bot", `${message}\n你可以重试，或直接打字继续。`, "");
     setStatus(message, "error");
     lastFailed = attempt;
@@ -338,19 +346,37 @@
   // 不依赖服务端装 ffprobe，体积也可控（30s 约 960KB）。
   async function toWavBlob(blob) {
     const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (!Ctx || !window.OfflineAudioContext) return null;
+    lastConvertError = "";
+    if (!Ctx) {
+      lastConvertError = "浏览器不支持 AudioContext";
+      return null;
+    }
     const ctx = new Ctx();
     try {
-      const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
-      const rate = 16000;
-      const frames = Math.max(1, Math.ceil(decoded.duration * rate));
-      const offline = new OfflineAudioContext(1, frames, rate);
-      const source = offline.createBufferSource();
-      source.buffer = decoded;
-      source.connect(offline.destination);
-      source.start();
-      const rendered = await offline.startRendering();
-      const pcm = rendered.getChannelData(0);
+      let decoded;
+      try {
+        decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+      } catch (err) {
+        lastConvertError = `解码失败(${(err && err.name) || err})`;
+        return null;
+      }
+
+      let pcm;
+      let rate = 16000;
+      try {
+        const frames = Math.max(1, Math.ceil(decoded.duration * rate));
+        const offline = new OfflineAudioContext(1, frames, rate);
+        const source = offline.createBufferSource();
+        source.buffer = decoded;
+        source.connect(offline.destination);
+        source.start();
+        pcm = (await offline.startRendering()).getChannelData(0);
+      } catch (err) {
+        // 个别浏览器不接受 16k 目标采样率：退回按原始采样率编码，仍是合法 WAV
+        rate = decoded.sampleRate || 48000;
+        pcm = decoded.getChannelData(0);
+        lastConvertError = `重采样失败，已改用原始采样率 ${rate}`;
+      }
 
       const buffer = new ArrayBuffer(44 + pcm.length * 2);
       const view = new DataView(buffer);
@@ -377,7 +403,8 @@
       }
       return new Blob([view], { type: "audio/wav" });
     } catch (err) {
-      return null; // 解码失败就退回原始录音，不在这里把链路堵死
+      lastConvertError = `编码失败(${(err && err.name) || err})`;
+      return null;
     } finally {
       try {
         ctx.close();
@@ -762,6 +789,10 @@
       stopRecording("manual");
     }
   });
+
+  console.info(`[voice-commerce] app.js build ${BUILD}`);
+  const buildBadge = document.getElementById("buildBadge");
+  if (buildBadge) buildBadge.textContent = `构建 ${BUILD}`;
 
   ensureSession().catch((err) => {
     setStatus(err.message || String(err), "error");

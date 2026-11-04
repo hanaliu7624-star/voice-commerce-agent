@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from voice_commerce.audio import ensure_wav
 from voice_commerce.config import DEFAULT_CUSTOMER_ID, MAX_AUDIO_BYTES
 from voice_commerce.db import require_db
 from voice_commerce.graph import CommerceAgent
@@ -37,6 +38,22 @@ WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0")
 WEB_PORT = int(os.getenv("WEB_PORT") or os.getenv("PORT") or "7860")
 
 app = FastAPI(title="Voice Commerce Agent", version="0.2.0")
+
+
+@app.middleware("http")
+async def disable_stale_assets(request, call_next):
+    """页面每次都要重新校验，静态脚本允许条件请求。
+
+    前端修好但浏览器还在跑缓存里的旧脚本，是这类问题最难查的一种；
+    这里直接让 HTML 不缓存、静态资源必须回源校验（配合 ?v= 版本号）。
+    """
+    response = await call_next(request)
+    path = request.url.path
+    if path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    elif response.headers.get("content-type", "").startswith("text/html"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 # session_id -> CommerceAgent
 _sessions: dict[str, CommerceAgent] = {}
@@ -183,6 +200,13 @@ async def voice(
             detail=f"录音太大（{len(raw) // 1024}KB），请控制在 {MAX_AUDIO_BYTES // 1024 // 1024}MB 内。",
         )
     filename = audio.filename or "audio.webm"
+    # 浏览器录的是 webm，部分 whisper 实现解不出时长字段会直接 500；
+    # 前端已尽量先转 WAV，这里再兜一层：能转就转，转不了原样转发。
+    try:
+        raw, filename, note = ensure_wav(raw, filename)
+        logger.info("音频预处理：%s（%s）", note, filename)
+    except Exception as exc:  # noqa: BLE001 — 转码失败不应阻断识别尝试
+        logger.warning("音频转码失败，按原始格式转发：%s", exc)
     try:
         transcript = transcribe_audio(raw, filename=filename, language="zh")
     except SpeechTimeoutError as exc:

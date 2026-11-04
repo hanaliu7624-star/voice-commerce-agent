@@ -142,6 +142,13 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.build-badge {
+  color: var(--ink-soft);
+  opacity: 0.55;
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+
 .chat {
   flex: 1;
   display: flex;
