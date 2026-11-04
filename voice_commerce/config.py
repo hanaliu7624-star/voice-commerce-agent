@@ -49,6 +49,20 @@ LLM_API_KEY = _read_api_key()
 LLM_MODEL = os.getenv("LLM_MODEL", "qwen-plus")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-v3")
 
+# ---- 语音链路超时与上限（异常处理用，勿写死在业务代码里）----
+# 单次 ASR / TTS 的云端调用超时，避免网关无响应时页面一直转圈
+STT_TIMEOUT_S = float(os.getenv("STT_TIMEOUT_S", "30"))
+TTS_TIMEOUT_S = float(os.getenv("TTS_TIMEOUT_S", "8"))
+# 上传音频大小上限：浏览器 30s 的 opus 录音通常 < 1MB，10MB 足够且能挡住误传
+MAX_AUDIO_BYTES = int(os.getenv("MAX_AUDIO_BYTES", str(10 * 1024 * 1024)))
+# TTS 回退链：主模型不可用时依次尝试，全挂则前端降级为浏览器本地播报
+TTS_FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv("TTS_FALLBACK_MODELS", "tts-1-1106,tts-1-hd").split(",")
+    if m.strip()
+]
+
+
 
 def require_api_key() -> str:
     key = _read_api_key()

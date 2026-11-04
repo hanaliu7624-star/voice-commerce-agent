@@ -18,10 +18,15 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from voice_commerce.config import DEFAULT_CUSTOMER_ID
+from voice_commerce.config import DEFAULT_CUSTOMER_ID, MAX_AUDIO_BYTES
 from voice_commerce.db import require_db
 from voice_commerce.graph import CommerceAgent
-from voice_commerce.speech import synthesize_speech_base64, transcribe_audio
+from voice_commerce.speech import (
+    SpeechError,
+    SpeechTimeoutError,
+    synthesize_speech_base64,
+    transcribe_audio,
+)
 
 logger = logging.getLogger("voice_commerce.web")
 
@@ -52,6 +57,16 @@ class ChatRequest(BaseModel):
     speak: bool = True
 
 
+class TtsRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class TtsResponse(BaseModel):
+    audio_base64: str
+    audio_mime: str = "audio/mpeg"
+    tts_model: str
+
+
 class TurnResponse(BaseModel):
     session_id: str
     customer_id: str
@@ -64,6 +79,9 @@ class TurnResponse(BaseModel):
     confidence: float | None = None
     audio_base64: str | None = None
     audio_mime: str | None = None
+    # TTS 全部模型不可用时为 True：前端据此改用浏览器本地语音，不是静默失败
+    tts_degraded: bool = False
+    tts_model: str | None = None
 
 
 def _get_agent(session_id: str) -> CommerceAgent:
@@ -84,14 +102,16 @@ def _turn_payload(
     answer = (result.final_answer or "").strip() or "我这边暂时没有查到可用信息，请再说一遍。"
     audio_b64 = None
     audio_mime = None
+    tts_degraded = False
+    tts_model = None
     if speak:
         try:
-            audio_b64 = synthesize_speech_base64(answer)
+            audio_b64, tts_model = synthesize_speech_base64(answer)
             audio_mime = "audio/mpeg"
-        except Exception as exc:  # noqa: BLE001 — Demo：TTS 失败仍返回文字
-            logger.warning("TTS failed: %s", exc)
-            audio_b64 = None
-            audio_mime = None
+        except SpeechError as exc:
+            # TTS 挂了不算本轮失败：文字照常返回，前端改用本地语音播报
+            logger.warning("TTS 降级为文字：%s", exc)
+            tts_degraded = True
     return TurnResponse(
         session_id=session_id,
         customer_id=agent.customer_id,
@@ -104,6 +124,8 @@ def _turn_payload(
         confidence=getattr(result, "confidence", None),
         audio_base64=audio_b64,
         audio_mime=audio_mime,
+        tts_degraded=tts_degraded,
+        tts_model=tts_model,
     )
 
 
@@ -154,14 +176,25 @@ async def voice(
     raw = await audio.read()
     if not raw:
         raise HTTPException(status_code=400, detail="没有收到录音，请重试。")
+    if len(raw) > MAX_AUDIO_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"录音太大（{len(raw) // 1024}KB），请控制在 {MAX_AUDIO_BYTES // 1024 // 1024}MB 内。",
+        )
     filename = audio.filename or "audio.webm"
     try:
         transcript = transcribe_audio(raw, filename=filename, language="zh")
+    except SpeechTimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except SpeechError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
+        logger.exception("transcribe failed")
         raise HTTPException(status_code=502, detail=f"语音识别失败：{exc}") from exc
     if not transcript:
+        # 静音 / 没人声：明确告诉用户是「没听清」，而不是当成一次正常提问
         raise HTTPException(status_code=400, detail="没听清，请再说一遍。")
     try:
         result = agent.ask(transcript)
@@ -171,6 +204,19 @@ async def voice(
         logger.exception("voice ask failed")
         raise HTTPException(status_code=502, detail=f"客服处理失败：{exc}") from exc
     return _turn_payload(session_id, agent, result, transcript=transcript, speak=speak)
+
+
+@app.post("/api/tts", response_model=TtsResponse)
+def tts(body: TtsRequest) -> TtsResponse:
+    """独立的播报接口：文字先返回，音频随后取，避免 TTS 拖慢首字。
+
+    全部模型不可用时返回 503（并进入冷却期），前端立刻改用浏览器本地语音。
+    """
+    try:
+        audio_b64, model = synthesize_speech_base64(body.text)
+    except SpeechError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return TtsResponse(audio_base64=audio_b64, tts_model=model)
 
 
 @app.get("/")
@@ -197,6 +243,13 @@ def main() -> None:
     logging.info("LLM_API_KEY 已加载: %s (长度=%s)", bool(LLM_API_KEY), len(LLM_API_KEY or ""))
     require_api_key()  # 启动时立刻失败，避免打开网页后才报错
     require_db()
+    # 网关若不支持 audio/speech，单次调用要卡十几秒；启动时探一次，后续直接降级
+    from voice_commerce.speech import probe_tts_available
+
+    if probe_tts_available():
+        logging.info("TTS 探测通过：使用云端语音播报")
+    else:
+        logging.warning("TTS 不可用：播报将降级为浏览器本地语音（文字不受影响）")
     uvicorn.run(
         "voice_commerce.web:app",
         host=WEB_HOST,

@@ -12,6 +12,8 @@ data/*.db
 data/*.json
 data/.generated
 traces/
+# 本地 Agent 记忆（与代码无关，不入库）
+.workbuddy/
 .idea/
 .vscode/
 *.log
